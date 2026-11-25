@@ -657,7 +657,7 @@ rule plot_medaka_benchmark:
 rule plot_coverage_accuracy:
     """Concordance against the adotto/GIAB HG002 truth as a function of ONT sequencing depth.
 
-    Two panels: the agreement metrics, and the number of loci actually genotyped. The second
+    Two panels: the agreement metrics, and the call rate (called / targeted loci). The second
     matters because at low depth a locus can simply fail the read-support threshold, and
     concordance is only computed over loci that produced a genotype.
     """
@@ -679,7 +679,7 @@ rule plot_coverage_accuracy:
         ]
 
         fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.14,
-                            subplot_titles=['Concordance with truth', 'Loci genotyped'])
+                            subplot_titles=['Concordance with truth', 'Call rate'])
 
         for label, column, color in metrics:
             fig.add_trace(go.Scatter(
@@ -690,8 +690,8 @@ rule plot_coverage_accuracy:
             ), row=1, col=1)
 
         fig.add_trace(go.Scatter(
-            x=df['coverage'], y=df['loci_assessed'],
-            mode='lines+markers', name='Loci assessed',
+            x=df['coverage'], y=df['call_rate_percent'],
+            mode='lines+markers', name='Call rate',
             line=dict(color='#9467bd', width=3),
             marker=dict(color='#9467bd', size=10, line=dict(width=1, color='white')),
             showlegend=False,
@@ -725,7 +725,7 @@ rule plot_coverage_accuracy:
             )
 
         axis_style = dict(showline=True, linewidth=2, linecolor='black')
-        for col_i, y_title in enumerate(['Genotypes matching truth (%)', 'Loci assessed'], start=1):
+        for col_i, y_title in enumerate(['Genotypes matching truth (%)', 'Call rate (%)'], start=1):
             fig.update_xaxes(
                 title_text='Coverage (x)', title_font_size=20, tickfont_size=16,
                 tickmode='array', tickvals=list(df['coverage']),
@@ -737,6 +737,7 @@ rule plot_coverage_accuracy:
                 row=1, col=col_i, **axis_style,
             )
         fig.update_yaxes(range=[0, 105], row=1, col=1)
+        fig.update_yaxes(range=[0, 105], row=1, col=2)
 
         fig.write_html(output[0], config={
             'toImageButtonOptions': {

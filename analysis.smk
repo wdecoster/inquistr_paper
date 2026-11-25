@@ -510,7 +510,8 @@ rule all:
         "tool_comparison/benchmark_inquistr_requirespanning_vs_longtr_ont.tsv",
         "tool_comparison/benchmark_inquistr_requirespanning_vs_longtr_ont.html",
         "tool_comparison/benchmark_inquistr_requirespanning_vs_longtr_ont_discrepancies.tsv",
-        expand("benchmarking/accuracy_{technology}.tsv", technology=TECHNOLOGIES),
+        # benchmarking/accuracy_{technology}.tsv (inquiSTR_accuracy, full-region run) is no longer a
+        # target: the headline tables score the catalog run via inquiSTR_catalog_accuracy
         # TRGT and LongTR genotype accuracy vs the adotto/GIAB HG002 truth
         "tool_comparison/trgt_accuracy_pacbio.tsv",
         "tool_comparison/trgt_accuracy_pacbio.html",
@@ -1528,8 +1529,8 @@ rule benchmark_inquistr_requirespanning_vs_trgt_pacbio:
     This isolates spanning-read-only calls to assess how much accuracy improves
     when soft-clipped genotypes are excluded."""
     input:
-        test = "tool_comparison/pacbio-inquistr-adotto-requirespanning.inq.gz",
-        truth = "tool_comparison/pacbio-trgt-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/pacbio-inquistr-adotto-requirespanning.inq.gz",
+        truth = "tool_comparison/autosomal/pacbio-trgt-adotto_rep1.inq.gz",
     output:
         txt = "tool_comparison/benchmark_inquistr_requirespanning_vs_trgt_pacbio.tsv",
         plot = "tool_comparison/benchmark_inquistr_requirespanning_vs_trgt_pacbio.html",
@@ -1587,8 +1588,8 @@ rule benchmark_inquistr_requirespanning_vs_longtr_ont:
     This isolates spanning-read-only calls to assess how much accuracy improves
     when soft-clipped genotypes are excluded."""
     input:
-        test = "tool_comparison/ont-inquistr-adotto-requirespanning.inq.gz",
-        truth = "tool_comparison/ont-longtr-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/ont-inquistr-adotto-requirespanning.inq.gz",
+        truth = "tool_comparison/autosomal/ont-longtr-adotto_rep1.inq.gz",
     output:
         txt = "tool_comparison/benchmark_inquistr_requirespanning_vs_longtr_ont.tsv",
         plot = "tool_comparison/benchmark_inquistr_requirespanning_vs_longtr_ont.html",
@@ -2073,11 +2074,23 @@ rule call_ont_coverage:
         """
 
 
-rule benchmark_ont_coverage:
-    """Score one coverage level against the adotto/GIAB HG002 truth."""
+rule autosomal_coverage_calls:
+    """One coverage level's calls restricted to chr1-chr22 (see AUTOSOME_AWK)."""
     input:
-        truth_bed = ADOTTO_TRUTH,
-        genotypes = "coverage/ont_{coverage}x.inq.gz",
+        "coverage/ont_{coverage}x.inq.gz"
+    output:
+        "coverage/autosomal/ont_{coverage}x.inq.gz"
+    shell:
+        """
+        zcat {input} | awk '/^#/ || $1 == "chromosome" || {AUTOSOME_AWK}' | gzip > {output}
+        """
+
+
+rule benchmark_ont_coverage:
+    """Score one coverage level against the autosomal adotto/GIAB HG002 truth."""
+    input:
+        truth_bed = AUTOSOMAL_TRUTH,
+        genotypes = "coverage/autosomal/ont_{coverage}x.inq.gz",
         version = "inquiSTR_version.txt"
     output:
         txt = "coverage/accuracy_{coverage}x.tsv"
@@ -2104,21 +2117,48 @@ rule benchmark_ont_coverage:
 
 
 rule aggregate_coverage_accuracy:
-    """Collect the per-coverage benchmark outputs into one table."""
+    """Collect the per-coverage benchmark outputs into one table.
+
+    Adds the call rate (called / targeted, as in the stratified analysis), because at low depth
+    loci drop out and the concordance percentages are conditional on a locus having been called.
+    """
     input:
-        expand("coverage/accuracy_{coverage}x.tsv",
-               coverage=[coverage_label(c) for c in COVERAGE_LEVELS])
+        accuracy = expand("coverage/accuracy_{coverage}x.tsv",
+                          coverage=[coverage_label(c) for c in COVERAGE_LEVELS]),
+        calls = expand("coverage/autosomal/ont_{coverage}x.inq.gz",
+                       coverage=[coverage_label(c) for c in COVERAGE_LEVELS]),
+        truth_bed = ADOTTO_TRUTH,
+        catalog = "adotto_TRGT.bed.gz"
     output:
         "coverage/accuracy_by_coverage.tsv"
+    params:
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     run:
+        import numpy as np
         import pandas as pd
 
+        truth = autosomes_only(load_truth_alleles(input.truth_bed, params.max_locus))
+        catalog = autosomes_only(load_catalog_intervals(input.catalog))
+        in_catalog = match_intervals_by_overlap(catalog, truth, params.min_reciprocal_overlap)
+        targeted_idx = np.unique(in_catalog[in_catalog >= 0])
+
         rows = []
-        for coverage, path in zip(COVERAGE_LEVELS, input):
+        for coverage, path, calls_path in zip(COVERAGE_LEVELS, input.accuracy, input.calls):
             metrics = parse_accuracy_percentages(path)
+            calls = autosomes_only(load_call_alleles(calls_path))
+            matched = match_intervals_by_overlap(calls, truth, params.min_reciprocal_overlap)
+            called = np.zeros(len(truth), dtype=bool)
+            ok = (matched >= 0) & calls["call"].notna().to_numpy()
+            called[matched[ok]] = True
+            n_targeted = len(targeted_idx)
+            n_called = int(called[targeted_idx].sum())
             rows.append({
                 "coverage": coverage,
                 "loci_assessed": parse_loci_assessed(path),
+                "n_targeted": n_targeted,
+                "n_called": n_called,
+                "call_rate_percent": 100 * n_called / n_targeted,
                 "exact_percent": metrics["exact"],
                 "within_1bp_percent": metrics["within_1bp"],
                 "within_3bp_percent": metrics["within_3bp"],
@@ -2320,8 +2360,14 @@ rule aggregate_straglr_chr21_results:
 
 rule convert_straglr_to_inquistr_format:
     """Convert STRaglr BED output to inquiSTR format for benchmarking.
-    Removes header lines (starting with '#') and keeps columns 1-5 and 8.
-    Adds inquiSTR-compatible header.
+
+    STRaglr reports each allele as `allele:size`, the size in bp of the genotyped repeat tract
+    (it was run with --genotype_in_size), whereas the inquiSTR format holds the length difference
+    from the reference in bp. The difference is taken against the catalog interval
+    (end - begin). Missing alleles are written as `-` by STRaglr and become NaN. STRaglr
+    measures the tract of its target motif, so for impure or compound loci this is an
+    approximation and part of any disagreement reflects that definition, not genotyping error.
+    Header lines (starting with '#') are removed and an inquiSTR-compatible header is added.
     """
     input:
         bed = "tool_comparison/{technology}-straglr-chr21_rep{replicate}.bed"
@@ -2331,9 +2377,12 @@ rule convert_straglr_to_inquistr_format:
         "logs/convert_straglr_to_inquistr_{technology}_rep{replicate}.log"
     shell:
         """
-           awk 'BEGIN {{OFS="\t"; print "chromosome", "begin", "end", "info", "straglr_H1", "straglr_H2"}} \
-               $0 !~ /^#/ {{print $1, $2, $3, $4, $5, $8}}' {input.bed} \
-             | gzip > {output.inq} 2> {log}
+        awk 'BEGIN {{OFS="\t"; print "# file_type=individual_call"; print "chromosome", "begin", "end", "info", "straglr_H1", "straglr_H2"}} \
+            $0 !~ /^#/ {{span = $3 - $2; \
+                h1 = ($5 == "-") ? "NaN" : $5 - span; \
+                h2 = ($8 == "-") ? "NaN" : $8 - span; \
+                print $1, $2, $3, $4, h1, h2}}' {input.bed} \
+          | gzip > {output.inq} 2> {log}
         """
 
 

@@ -53,6 +53,9 @@ The workflow expects the following to exist at hard-coded locations (defined at 
 - **Deep HG002 ONT alignment** — `ONT_FULL_CRAM`, roughly 50x, deeper than the `ont.cram` used
   by the rest of the workflow. `ONT_FULL_COVERAGE` records that estimate and sets the
   subsampling fractions.
+- **Launch environment** — `envs/workflow.yml` (Snakemake, pandas, numpy, plotly). The `run:` blocks,
+  including every plotly figure in `plotting.smk`, execute inside the Snakemake process, and Snakemake
+  cannot attach a `conda:` environment to a `run:` rule, so launch the workflow from this environment.
 - **conda environments** — `envs/straglr.yml`, `envs/minimap2.yml`, `envs/medaka.yml` (not
   committed; required for the STRaglr, HG01514 realignment and medaka tandem rules).
 
@@ -221,9 +224,10 @@ downsample_ont_coverage (per level, temp() CRAM) → call_ont_coverage → bench
 Levels are nominal depths derived from `ONT_FULL_COVERAGE` rather than measured ones, and the
 subsampling seed is fixed so reruns select the same reads. The downsampled CRAMs are `temp()`:
 the ten levels together hold ~5.5x the reads of the source file, and only the genotypes are
-needed afterwards. The figure plots the loci assessed alongside the concordance metrics, since
-at low depth a locus can fail the read-support threshold outright and concordance is only
-computed over loci that produced a genotype.
+needed afterwards. Calls are scored on autosomes only. The figure plots the call rate (called /
+targeted loci, as in the stratified analysis) alongside the concordance metrics, since at low
+depth a locus can fail the read-support threshold outright and concordance is only computed over
+loci that produced a genotype.
 
 ### 4. chr21 STRaglr comparison (`tool_comparison/…chr21…`)
 

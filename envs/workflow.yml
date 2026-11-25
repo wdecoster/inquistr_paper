@@ -1,0 +1,15 @@
+# Environment to launch the workflow from. The `run:` blocks (aggregation and the plotly figures
+# in plotting.smk) execute inside the Snakemake process itself, and Snakemake cannot attach a
+# `conda:` environment to a `run:` rule, so these packages must be in the launching environment.
+#   mamba env create -f envs/workflow.yml
+#   mamba run -n inquistr-paper snakemake -s analysis.smk <target> --use-conda --cores <N>
+name: inquistr-paper
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python>=3.11
+  - snakemake>=8
+  - pandas
+  - numpy
+  - plotly
