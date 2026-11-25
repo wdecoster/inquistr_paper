@@ -63,10 +63,19 @@ MEDAKA_MODEL = ""
 TECHNOLOGIES = ["ont", "pacbio"]
 THREAD_COUNTS = list(range(1, 13))  # 1 to 12 threads
 REPLICATES = list(range(1,6))  # 5 replicates
+PACBIO_MINLEN = 1  # inquiSTR call --minlen for PacBio; ONT uses the inquiSTR default
 MAX_LOCUS = 10000  # limit to loci shorter than 10kb for genotyping
+# Catalog and truth intervals describe the same repeats with different boundaries, so loci are
+# paired by overlap; a pair must share this fraction of the longer of the two intervals.
+MIN_RECIPROCAL_OVERLAP = 0.5
 
 # Truth set used for all accuracy benchmarking: the adotto/GIAB HG002 tandem repeat benchmark
 ADOTTO_TRUTH = "/home/AD/wdecoster/optimize_inquiSTR/adotto/HG002_GRCh38_TandemRepeats_v1.0.bed.gz"
+# The headline accuracy comparison is restricted to the autosomes: HG002 is male, so chrX/chrY
+# are hemizygous and a diploid call versus a diploid truth is not well defined there.
+# Genotyping still runs on the whole catalog; only the scored loci are restricted.
+AUTOSOME_AWK = r'$1 ~ /^chr([1-9]|1[0-9]|2[0-2])$/'
+AUTOSOMAL_TRUTH = "tool_comparison/autosomal/adotto_truth.bed.gz"
 
 # Length-stratified accuracy analysis: the call set representing each tool per technology.
 # rep1 is representative, since accuracy does not depend on the replicate. The TRGT/LongTR
@@ -81,6 +90,12 @@ STRATIFIED_CALLSETS = {
     ("pacbio", "TRGT"): "tool_comparison/pacbio-trgt-adotto_rep1.inq.gz",
     ("pacbio", "LongTR"): "tool_comparison/pacbio-longtr-adotto_rep1.inq.gz",
     ("ont", "LongTR"): "tool_comparison/ont-longtr-adotto_rep1.inq.gz",
+}
+
+# Call sets that are stratified (for their call rate) but kept out of the headline stratified
+# figures, following the special-case pattern used for STRaglr and medaka tandem
+STRATIFIED_EXTRA_CALLSETS = {
+    ("ont", "medaka"): "tool_comparison/ont-medaka-adotto_rep1.inq.gz",
 }
 
 # Lower edges (bp) of the truth allele length bins; the last bin is open-ended
@@ -131,6 +146,18 @@ def parse_accuracy_percentages(path):
     return parsed
 
 
+def overall_call_rate(stratified_tsv):
+    """Overall call rate from a per-length-bin stratified accuracy table.
+
+    Called loci over targeted loci (truth loci that are in the calling catalog), summed over
+    all length bins, so loci a caller dropped count against it.
+    """
+    import pandas as pd
+
+    table = pd.read_csv(stratified_tsv, sep="\t")
+    return 100 * table["n_called"].sum() / table["n_targeted"].sum()
+
+
 def length_bin_labels(edges=None):
     """Labels for the truth allele length bins defined by `edges` (lower edges, bp).
 
@@ -140,6 +167,14 @@ def length_bin_labels(edges=None):
     labels = [f"{low}-{high}" for low, high in zip(edges, edges[1:])]
     labels.append(f">{edges[-1]}")
     return labels
+
+
+AUTOSOMES = {f"chr{n}" for n in range(1, 23)}
+
+
+def autosomes_only(frame):
+    """Keep only rows on chr1-chr22 (see AUTOSOME_AWK for why)."""
+    return frame[frame["chromosome"].isin(AUTOSOMES)].reset_index(drop=True)
 
 
 def load_truth_alleles(bed_path, max_locus, mode="MAX"):
@@ -168,21 +203,101 @@ def load_truth_alleles(bed_path, max_locus, mode="MAX"):
     return truth[["chromosome", "begin", "end", "truth_allele", "truth_length"]]
 
 
-def load_catalog_keys(catalog_path):
-    """Load the `chromosome:begin` keys of the catalog the tools were asked to genotype.
+def load_catalog_intervals(catalog_path):
+    """Load the intervals of the catalog the tools were asked to genotype.
 
-    The adotto truth set covers roughly 1.6M Tier1 loci while the calling catalog holds
-    ~0.9M, and only ~11% share a start coordinate. Truth loci with no catalog entry were
-    never presented to any tool, so they have to be excluded from the call-rate denominator
-    or every tool looks like it drops ~90% of loci. The two ONT catalogs
-    (`adotto_TRGT.bed.gz`, `adotto_LongTR.bed`) carry identical coordinates and differ only
-    in the fourth column, so one catalog serves every call set.
+    Truth loci with no catalog entry were never presented to any tool, so they have to be
+    excluded from the call-rate denominator or every tool looks like it drops most loci. The
+    two ONT catalogs (`adotto_TRGT.bed.gz`, `adotto_LongTR.bed`) carry identical coordinates
+    and differ only in the fourth column, so one catalog serves every call set.
     """
     import pandas as pd
 
-    catalog = pd.read_csv(catalog_path, sep="\t", header=None, usecols=[0, 1], comment="#")
-    catalog.columns = ["chromosome", "begin"]
-    return pd.MultiIndex.from_arrays([catalog["chromosome"], catalog["begin"]])
+    catalog = pd.read_csv(catalog_path, sep="\t", header=None, usecols=[0, 1, 2], comment="#")
+    catalog.columns = ["chromosome", "begin", "end"]
+    return catalog
+
+
+def match_intervals_by_overlap(left, right, min_reciprocal_overlap=MIN_RECIPROCAL_OVERLAP):
+    """Best-overlap pairing between two interval sets, with one `right` interval per `left` one.
+
+    The calling catalog (TRGT's repackaged `adotto_repeats.hg38.bed.gz`) and the adotto/GIAB
+    truth describe the same repeats but disagree on the exact boundaries: only ~20% of catalog
+    loci share a start coordinate with a truth locus, and the ones that do are heavily skewed
+    towards short repeats, so matching on `chromosome:begin` scores every tool on a small and
+    biased subset. This pairs them the way `inquiSTR benchmark --match-overlap` does: each
+    `left` interval takes the `right` interval it shares the most bases with, the pair survives
+    only if those shared bases reach `min_reciprocal_overlap` of the longer of the two
+    intervals, and a `right` interval that several `left` intervals reach for goes to the one
+    with the strongest overlap so no truth genotype is scored twice.
+
+    Both frames need `chromosome`, `begin` and `end` columns, and neither may contain intervals
+    that overlap others within the same frame (true for the catalog, the call sets and the
+    truth). Returns an array of positional indices into `right`, -1 where there is no partner.
+    """
+    import numpy as np
+    import pandas as pd
+
+    left = left.reset_index(drop=True)
+    right = right.reset_index(drop=True)
+    match = np.full(len(left), -1, dtype=np.int64)
+    score = np.zeros(len(left))
+
+    for chromosome, group in left.groupby("chromosome", sort=False):
+        target = right[right["chromosome"] == chromosome].sort_values("begin")
+        if target.empty:
+            continue
+        right_begin = target["begin"].to_numpy()
+        right_end = target["end"].to_numpy()
+        right_pos = target.index.to_numpy()
+
+        left_begin = group["begin"].to_numpy()
+        left_end = group["end"].to_numpy()
+        left_pos = group.index.to_numpy()
+
+        # Non-overlapping sorted targets means the candidates for one interval are the
+        # contiguous slice [lo, hi)
+        lo = np.searchsorted(right_end, left_begin, side="right")
+        hi = np.searchsorted(right_begin, left_end, side="left")
+        count = hi - lo
+
+        # Exactly one candidate is overwhelmingly the common case, so keep it vectorised
+        single = np.nonzero(count == 1)[0]
+        if single.size:
+            best = lo[single]
+            shared = np.minimum(left_end[single], right_end[best]) - np.maximum(
+                left_begin[single], right_begin[best]
+            )
+            longer = np.maximum(
+                left_end[single] - left_begin[single], right_end[best] - right_begin[best]
+            )
+            reciprocal = np.where(longer > 0, shared / np.maximum(longer, 1), 0.0)
+            keep = reciprocal >= min_reciprocal_overlap
+            match[left_pos[single[keep]]] = right_pos[best[keep]]
+            score[left_pos[single[keep]]] = reciprocal[keep]
+
+        for i in np.nonzero(count > 1)[0]:
+            candidates = np.arange(lo[i], hi[i])
+            shared = np.minimum(left_end[i], right_end[candidates]) - np.maximum(
+                left_begin[i], right_begin[candidates]
+            )
+            best = candidates[shared.argmax()]
+            longer = max(left_end[i] - left_begin[i], right_end[best] - right_begin[best])
+            reciprocal = shared.max() / longer if longer else 0.0
+            if reciprocal >= min_reciprocal_overlap:
+                match[left_pos[i]] = right_pos[best]
+                score[left_pos[i]] = reciprocal
+
+    # Award each `right` interval to its strongest claimant; ties keep the first in input order
+    claims = pd.DataFrame({"right": match, "score": score})
+    claims = claims[claims["right"] >= 0]
+    winners = claims.sort_values("score", ascending=False, kind="stable").drop_duplicates(
+        subset="right", keep="first"
+    )
+
+    resolved = np.full(len(left), -1, dtype=np.int64)
+    resolved[winners.index.to_numpy()] = winners["right"].to_numpy()
+    return resolved
 
 
 def load_call_alleles(call_path, mode="MAX"):
@@ -209,7 +324,7 @@ def load_call_alleles(call_path, mode="MAX"):
     calls["call"] = alleles.max(axis=1) if mode == "MAX" else alleles.min(axis=1)
     # keep="last" mirrors the HashMap insertion order of `inquiSTR benchmark`
     calls = calls.drop_duplicates(subset=["chromosome", "begin"], keep="last")
-    return calls[["chromosome", "begin", "call"]]
+    return calls[["chromosome", "begin", "end", "call"]]
 
 
 def medaka_vcf_to_inquistr(vcf_path, out_path, sample_name="medaka"):
@@ -292,6 +407,10 @@ def render_accuracy_table(rows):
     headers = [
         "Technology", "Test set", "Truth set", "Within 3 bp", "Within 1 bp", "Exact matches",
     ]
+    # Accuracy is conditional on a locus being called, so show the call rate when it is known
+    with_call_rate = all("call_rate" in metrics for *_, metrics in rows)
+    if with_call_rate:
+        headers.append("Call rate")
     table = [
         [
             technology,
@@ -300,7 +419,7 @@ def render_accuracy_table(rows):
             f"{metrics['within_3bp']:.2f}%",
             f"{metrics['within_1bp']:.2f}%",
             f"{metrics['exact']:.2f}%",
-        ]
+        ] + ([f"{metrics['call_rate']:.2f}%"] if with_call_rate else [])
         for technology, test_set, truth_set, metrics in rows
     ]
     widths = [len(h) for h in headers]
@@ -868,6 +987,9 @@ rule inquiSTR_adotto:
         "logs/inquiSTR_adotto_rep{replicate}.log"
     params:
         inquiSTR = inquiSTR,
+        # PacBio HiFi has few 1 bp errors, and counting 1 bp indels recovers 1 bp alleles; the
+        # inquiSTR default (2) is better on ONT, so it is set explicitly for PacBio only
+        minlen = PACBIO_MINLEN,
         reference = reference,
         max_locus = MAX_LOCUS # limit to loci shorter than 10kb for genotyping
     threads:
@@ -878,6 +1000,7 @@ rule inquiSTR_adotto:
         """
         /usr/bin/time -v -o {output.timing} \
         {params.inquiSTR} call {input.pacbio} \
+            --minlen {params.minlen} \
             --region-file {input.catalog} \
             --threads {threads} \
             --reference {params.reference} \
@@ -914,6 +1037,9 @@ rule inquiSTR_adotto_longtr:
         "logs/inquiSTR_adotto_longtr_rep{replicate}.log"
     params:
         inquiSTR = inquiSTR,
+        # PacBio HiFi has few 1 bp errors, and counting 1 bp indels recovers 1 bp alleles; the
+        # inquiSTR default (2) is better on ONT, so it is set explicitly for PacBio only
+        minlen = PACBIO_MINLEN,
         reference = reference,
         max_locus = MAX_LOCUS
     threads:
@@ -924,6 +1050,7 @@ rule inquiSTR_adotto_longtr:
         """
         /usr/bin/time -v -o {output.timing} \
         {params.inquiSTR} call {input.pacbio} \
+            --minlen {params.minlen} \
             --region-file {input.catalog} \
             --threads {threads} \
             --reference {params.reference} \
@@ -1338,8 +1465,8 @@ rule benchmark_inquistr_vs_trgt_pacbio:
     inquiSTR format (--truth). Uses rep1 as a representative call for accuracy comparison.
     """
     input:
-        test = "tool_comparison/pacbio-inquistr-adotto_rep1.inq.gz",
-        truth = "tool_comparison/pacbio-trgt-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/pacbio-inquistr-adotto_rep1.inq.gz",
+        truth = "tool_comparison/autosomal/pacbio-trgt-adotto_rep1.inq.gz",
     output:
         txt = "tool_comparison/benchmark_inquistr_vs_trgt_pacbio.tsv",
         plot = "tool_comparison/benchmark_inquistr_vs_trgt_pacbio.html",
@@ -1376,6 +1503,9 @@ rule inquiSTR_adotto_requirespanning:
         "logs/inquiSTR_adotto_requirespanning.log"
     params:
         inquiSTR = inquiSTR,
+        # PacBio HiFi has few 1 bp errors, and counting 1 bp indels recovers 1 bp alleles; the
+        # inquiSTR default (2) is better on ONT, so it is set explicitly for PacBio only
+        minlen = PACBIO_MINLEN,
         reference = reference,
         max_locus = MAX_LOCUS
     threads:
@@ -1383,6 +1513,7 @@ rule inquiSTR_adotto_requirespanning:
     shell:
         """
         {params.inquiSTR} call {input.pacbio} \
+            --minlen {params.minlen} \
             --region-file {input.catalog} \
             --threads {threads} \
             --reference {params.reference} \
@@ -1487,8 +1618,8 @@ rule benchmark_inquistr_vs_longtr_pacbio:
     inquiSTR format (--truth). Uses rep1 as a representative call for accuracy comparison.
     """
     input:
-        test = "tool_comparison/pacbio-inquistr-adotto_rep1.inq.gz",
-        truth = "tool_comparison/pacbio-longtr-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/pacbio-inquistr-adotto_rep1.inq.gz",
+        truth = "tool_comparison/autosomal/pacbio-longtr-adotto_rep1.inq.gz",
     output:
         txt = "tool_comparison/benchmark_inquistr_vs_longtr_pacbio.tsv",
         plot = "tool_comparison/benchmark_inquistr_vs_longtr_pacbio.html",
@@ -1516,8 +1647,8 @@ rule benchmark_inquistr_vs_longtr_ont:
     inquiSTR format (--truth). Uses rep1 as a representative call for accuracy comparison.
     """
     input:
-        test = "tool_comparison/ont-inquistr-adotto_rep1.inq.gz",
-        truth = "tool_comparison/ont-longtr-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/ont-inquistr-adotto_rep1.inq.gz",
+        truth = "tool_comparison/autosomal/ont-longtr-adotto_rep1.inq.gz",
     output:
         txt = "tool_comparison/benchmark_inquistr_vs_longtr_ont.tsv",
         plot = "tool_comparison/benchmark_inquistr_vs_longtr_ont.html",
@@ -1555,7 +1686,8 @@ rule inquiSTR_accuracy:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS # limit to same length as used in genotyping
+        max_locus = MAX_LOCUS, # limit to same length as used in genotyping
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/inquiSTR_accuracy_{technology}.log"
     shell:
@@ -1564,6 +1696,8 @@ rule inquiSTR_accuracy:
             --truth {input.truth_bed} \
             --mode MAX \
             --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --plot {output.plot} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
@@ -1578,8 +1712,8 @@ rule trgt_accuracy:
     inquiSTR_accuracy. Uses the rep1 TRGT calls converted to inquiSTR format as --test.
     """
     input:
-        truth_bed = "/home/AD/wdecoster/optimize_inquiSTR/adotto/HG002_GRCh38_TandemRepeats_v1.0.bed.gz",
-        genotypes = "tool_comparison/pacbio-trgt-adotto_rep1.inq.gz",
+        truth_bed = AUTOSOMAL_TRUTH,
+        genotypes = "tool_comparison/autosomal/pacbio-trgt-adotto_rep1.inq.gz",
         version = "inquiSTR_version.txt"
     output:
         txt = "tool_comparison/trgt_accuracy_pacbio.tsv",
@@ -1587,7 +1721,8 @@ rule trgt_accuracy:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS # limit to same length as used in genotyping
+        max_locus = MAX_LOCUS, # limit to same length as used in genotyping
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/trgt_accuracy_pacbio.log"
     shell:
@@ -1596,6 +1731,8 @@ rule trgt_accuracy:
             --truth {input.truth_bed} \
             --mode MAX \
             --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --plot {output.plot} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
@@ -1610,8 +1747,8 @@ rule longtr_accuracy:
     mirroring inquiSTR_accuracy. Uses the rep1 LongTR calls converted to inquiSTR format as --test.
     """
     input:
-        truth_bed = "/home/AD/wdecoster/optimize_inquiSTR/adotto/HG002_GRCh38_TandemRepeats_v1.0.bed.gz",
-        genotypes = "tool_comparison/{technology}-longtr-adotto_rep1.inq.gz",
+        truth_bed = AUTOSOMAL_TRUTH,
+        genotypes = "tool_comparison/autosomal/{technology}-longtr-adotto_rep1.inq.gz",
         version = "inquiSTR_version.txt"
     output:
         txt = "tool_comparison/longtr_accuracy_{technology}.tsv",
@@ -1619,7 +1756,8 @@ rule longtr_accuracy:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS # limit to same length as used in genotyping
+        max_locus = MAX_LOCUS, # limit to same length as used in genotyping
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/longtr_accuracy_{technology}.log"
     shell:
@@ -1628,12 +1766,79 @@ rule longtr_accuracy:
             --truth {input.truth_bed} \
             --mode MAX \
             --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --plot {output.plot} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
             --test {input.genotypes} \
             > {output.txt} 2> {log}
         """
+
+rule autosomal_truth:
+    """The adotto/GIAB truth BED restricted to chr1-chr22."""
+    input:
+        ADOTTO_TRUTH
+    output:
+        AUTOSOMAL_TRUTH
+    shell:
+        """
+        zcat {input} | awk '{AUTOSOME_AWK}' | gzip > {output}
+        """
+
+
+rule autosomal_calls:
+    """A call set in inquiSTR format restricted to chr1-chr22, keeping the `#` metadata and header lines."""
+    input:
+        "tool_comparison/{name}.inq.gz"
+    output:
+        "tool_comparison/autosomal/{name}.inq.gz"
+    wildcard_constraints:
+        name = r"[^/]+"
+    shell:
+        """
+        zcat {input} | awk '/^#/ || $1 == "chromosome" || {AUTOSOME_AWK}' | gzip > {output}
+        """
+
+
+rule inquiSTR_catalog_accuracy:
+    """
+    Compare the catalog-based inquiSTR genotypes against the adotto/GIAB HG002 truth.
+
+    `inquiSTR_accuracy` scores a run on the full adotto region set, whereas TRGT, LongTR and
+    medaka were all given the adotto_TRGT.bed.gz catalog. This scores the inquiSTR call set that
+    used that same catalog, so the headline accuracy table compares every caller on one locus
+    set. Mirrors longtr_accuracy.
+    """
+    input:
+        truth_bed = AUTOSOMAL_TRUTH,
+        genotypes = "tool_comparison/autosomal/{technology}-inquistr-adotto_rep1.inq.gz",
+        version = "inquiSTR_version.txt"
+    output:
+        txt = "tool_comparison/inquistr_catalog_accuracy_{technology}.tsv",
+        plot = "tool_comparison/inquistr_catalog_accuracy_{technology}.html"
+    params:
+        inquiSTR = inquiSTR,
+        tolerance = 3,
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
+    log:
+        "logs/inquistr_catalog_accuracy_{technology}.log"
+    shell:
+        """
+        {params.inquiSTR} benchmark \
+            --truth {input.truth_bed} \
+            --mode MAX \
+            --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
+            --plot {output.plot} \
+            --tolerance {params.tolerance} \
+            --max-locus {params.max_locus} \
+            --test {input.genotypes} \
+            > {output.txt} 2> {log}
+        """
+
 
 rule stratify_accuracy_by_length:
     """Accuracy against the adotto/GIAB HG002 truth, stratified by truth allele length.
@@ -1651,36 +1856,42 @@ rule stratify_accuracy_by_length:
     input:
         truth_bed = ADOTTO_TRUTH,
         catalog = "adotto_TRGT.bed.gz",
-        genotypes = lambda wildcards: STRATIFIED_CALLSETS[(wildcards.technology, wildcards.tool)]
+        genotypes = lambda wildcards: {**STRATIFIED_CALLSETS, **STRATIFIED_EXTRA_CALLSETS}[(wildcards.technology, wildcards.tool)]
     output:
         tsv = "tool_comparison/stratified_accuracy/{technology}-{tool}.tsv",
         errors = "tool_comparison/stratified_errors/{technology}-{tool}.tsv.gz"
     wildcard_constraints:
         technology = "|".join(TECHNOLOGIES),
         # longest first so that e.g. "inquiSTR-spanning" is not truncated to "inquiSTR"
-        tool = "|".join(sorted({tool for _, tool in STRATIFIED_CALLSETS}, key=lambda t: (-len(t), t)))
+        tool = "|".join(sorted({tool for _, tool in {**STRATIFIED_CALLSETS, **STRATIFIED_EXTRA_CALLSETS}}, key=lambda t: (-len(t), t)))
     params:
         tolerance = 3,
         relative_tolerance = 0.01,
         max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP,
         edges = LENGTH_BIN_EDGES
     run:
         import numpy as np
         import pandas as pd
 
-        truth = load_truth_alleles(input.truth_bed, params.max_locus)
-        calls = load_call_alleles(input.genotypes)
+        truth = autosomes_only(load_truth_alleles(input.truth_bed, params.max_locus))
+        calls = autosomes_only(load_call_alleles(input.genotypes))
 
-        # Left join: truth loci absent from the call set (or called NaN) count as not called
-        merged = truth.merge(calls, on=["chromosome", "begin"], how="left")
+        # The catalog and the truth disagree on interval boundaries, so pair them by overlap
+        # rather than on the start coordinate; truth loci with no call count as not called
+        merged = truth
+        matched = match_intervals_by_overlap(calls, merged, params.min_reciprocal_overlap)
+        merged["call"] = np.nan
+        paired = matched >= 0
+        merged.loc[matched[paired], "call"] = calls["call"].to_numpy()[paired]
         merged["abs_error"] = (merged["call"] - merged["truth_allele"]).abs()
 
         # Only truth loci that are in the calling catalog were ever presented to a tool;
         # the rest cannot be called by anyone and must stay out of the call-rate denominator
-        catalog_keys = load_catalog_keys(input.catalog)
-        merged["targeted"] = pd.MultiIndex.from_arrays(
-            [merged["chromosome"], merged["begin"]]
-        ).isin(catalog_keys)
+        catalog = autosomes_only(load_catalog_intervals(input.catalog))
+        targeted = match_intervals_by_overlap(catalog, merged, params.min_reciprocal_overlap)
+        merged["targeted"] = False
+        merged.loc[targeted[targeted >= 0], "targeted"] = True
 
         # Tolerance that scales with the allele, floored at the fixed tolerance
         scaled_tolerance = np.maximum(
@@ -1873,7 +2084,8 @@ rule benchmark_ont_coverage:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/benchmark_ont_{coverage}x.log"
     shell:
@@ -1882,6 +2094,8 @@ rule benchmark_ont_coverage:
             --truth {input.truth_bed} \
             --mode MAX \
             --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
             --test {input.genotypes} \
@@ -2135,7 +2349,8 @@ rule benchmark_straglr_chr21_accuracy:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/benchmark_straglr_chr21_accuracy_{technology}.log"
     shell:
@@ -2144,6 +2359,8 @@ rule benchmark_straglr_chr21_accuracy:
             --test {input.test_inq} \
             --truth {input.truth_bed} \
             --plot {output.plot} \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
             > {output.txt} 2> {log}
@@ -2162,7 +2379,8 @@ rule benchmark_inquistr_chr21_accuracy:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/benchmark_inquistr_chr21_accuracy_{technology}.log"
     shell:
@@ -2171,6 +2389,8 @@ rule benchmark_inquistr_chr21_accuracy:
             --test {input.test_inq} \
             --truth {input.truth_bed} \
             --plot {output.plot} \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
             > {output.txt} 2> {log}
@@ -2278,8 +2498,8 @@ rule medaka_accuracy_ont:
     Mirrors longtr_accuracy so the two ONT callers are scored identically.
     """
     input:
-        truth_bed = ADOTTO_TRUTH,
-        genotypes = "tool_comparison/ont-medaka-adotto_rep1.inq.gz",
+        truth_bed = AUTOSOMAL_TRUTH,
+        genotypes = "tool_comparison/autosomal/ont-medaka-adotto_rep1.inq.gz",
         version = "inquiSTR_version.txt"
     output:
         txt = "tool_comparison/medaka_accuracy_ont.tsv",
@@ -2287,7 +2507,8 @@ rule medaka_accuracy_ont:
     params:
         inquiSTR = inquiSTR,
         tolerance = 3,
-        max_locus = MAX_LOCUS
+        max_locus = MAX_LOCUS,
+        min_reciprocal_overlap = MIN_RECIPROCAL_OVERLAP
     log:
         "logs/medaka_accuracy_ont.log"
     shell:
@@ -2296,6 +2517,8 @@ rule medaka_accuracy_ont:
             --truth {input.truth_bed} \
             --mode MAX \
             --tier1 \
+            --match-overlap \
+            --min-reciprocal-overlap {params.min_reciprocal_overlap} \
             --plot {output.plot} \
             --tolerance {params.tolerance} \
             --max-locus {params.max_locus} \
@@ -2311,8 +2534,8 @@ rule benchmark_inquistr_vs_medaka_ont:
     percentages describe agreement between the two callers rather than accuracy.
     """
     input:
-        test = "tool_comparison/ont-inquistr-adotto_rep1.inq.gz",
-        truth = "tool_comparison/ont-medaka-adotto_rep1.inq.gz",
+        test = "tool_comparison/autosomal/ont-inquistr-adotto_rep1.inq.gz",
+        truth = "tool_comparison/autosomal/ont-medaka-adotto_rep1.inq.gz",
         version = "inquiSTR_version.txt"
     output:
         txt = "tool_comparison/benchmark_inquistr_vs_medaka_ont.tsv",
@@ -2417,8 +2640,8 @@ rule metrics_summary:
     """Create a plain-text summary of speed differences and accuracy metrics."""
     input:
         runtimes = "tool_comparison/results.tsv",
-        adotto_pacbio = "benchmarking/accuracy_pacbio.tsv",
-        adotto_ont = "benchmarking/accuracy_ont.tsv",
+        adotto_pacbio = "tool_comparison/inquistr_catalog_accuracy_pacbio.tsv",
+        adotto_ont = "tool_comparison/inquistr_catalog_accuracy_ont.tsv",
         trgt_pacbio = "tool_comparison/benchmark_inquistr_vs_trgt_pacbio.tsv",
         longtr_pacbio = "tool_comparison/benchmark_inquistr_vs_longtr_pacbio.tsv",
         longtr_ont = "tool_comparison/benchmark_inquistr_vs_longtr_ont.tsv",
@@ -2487,27 +2710,43 @@ rule metrics_summary:
 rule metrics_accuracy:
     """Create a plain-text summary of accuracy metrics without runtime aggregation."""
     input:
-        adotto_pacbio = "benchmarking/accuracy_pacbio.tsv",
-        adotto_ont = "benchmarking/accuracy_ont.tsv",
+        inquistr_truth_pacbio = "tool_comparison/inquistr_catalog_accuracy_pacbio.tsv",
+        inquistr_truth_ont = "tool_comparison/inquistr_catalog_accuracy_ont.tsv",
         trgt_pacbio = "tool_comparison/benchmark_inquistr_vs_trgt_pacbio.tsv",
         longtr_pacbio = "tool_comparison/benchmark_inquistr_vs_longtr_pacbio.tsv",
         longtr_ont = "tool_comparison/benchmark_inquistr_vs_longtr_ont.tsv",
         trgt_truth_pacbio = "tool_comparison/trgt_accuracy_pacbio.tsv",
         longtr_truth_pacbio = "tool_comparison/longtr_accuracy_pacbio.tsv",
-        longtr_truth_ont = "tool_comparison/longtr_accuracy_ont.tsv"
+        longtr_truth_ont = "tool_comparison/longtr_accuracy_ont.tsv",
+        medaka_truth_ont = "tool_comparison/medaka_accuracy_ont.tsv",
+        medaka_ont = "tool_comparison/benchmark_inquistr_vs_medaka_ont.tsv",
+        rate_inquistr_pacbio = "tool_comparison/stratified_accuracy/pacbio-inquiSTR.tsv",
+        rate_inquistr_ont = "tool_comparison/stratified_accuracy/ont-inquiSTR.tsv",
+        rate_trgt_pacbio = "tool_comparison/stratified_accuracy/pacbio-TRGT.tsv",
+        rate_longtr_pacbio = "tool_comparison/stratified_accuracy/pacbio-LongTR.tsv",
+        rate_longtr_ont = "tool_comparison/stratified_accuracy/ont-LongTR.tsv",
+        rate_medaka_ont = "tool_comparison/stratified_accuracy/ont-medaka.tsv"
     output:
         "tool_comparison/metrics_accuracy.txt"
     run:
         # Test set = the caller being evaluated; truth set = adotto/GIAB or another caller.
+        # Every caller was given the same adotto_TRGT.bed.gz catalog, so this is one locus set.
+        # The call rate belongs to the test set (called / targeted loci against the adotto/GIAB
+        # truth), so a caller-versus-caller row repeats the rate of its test set.
+        def metrics(path, rate_path):
+            return {**parse_accuracy_percentages(path), "call_rate": overall_call_rate(rate_path)}
+
         accuracy_rows = [
-            ("PacBio", "inquiSTR", "adotto/GIAB", parse_accuracy_percentages(input.adotto_pacbio)),
-            ("ONT", "inquiSTR", "adotto/GIAB", parse_accuracy_percentages(input.adotto_ont)),
-            ("PacBio", "TRGT", "adotto/GIAB", parse_accuracy_percentages(input.trgt_truth_pacbio)),
-            ("PacBio", "LongTR", "adotto/GIAB", parse_accuracy_percentages(input.longtr_truth_pacbio)),
-            ("ONT", "LongTR", "adotto/GIAB", parse_accuracy_percentages(input.longtr_truth_ont)),
-            ("PacBio", "inquiSTR", "TRGT", parse_accuracy_percentages(input.trgt_pacbio)),
-            ("PacBio", "inquiSTR", "LongTR", parse_accuracy_percentages(input.longtr_pacbio)),
-            ("ONT", "inquiSTR", "LongTR", parse_accuracy_percentages(input.longtr_ont)),
+            ("PacBio", "inquiSTR", "adotto/GIAB", metrics(input.inquistr_truth_pacbio, input.rate_inquistr_pacbio)),
+            ("ONT", "inquiSTR", "adotto/GIAB", metrics(input.inquistr_truth_ont, input.rate_inquistr_ont)),
+            ("PacBio", "TRGT", "adotto/GIAB", metrics(input.trgt_truth_pacbio, input.rate_trgt_pacbio)),
+            ("PacBio", "LongTR", "adotto/GIAB", metrics(input.longtr_truth_pacbio, input.rate_longtr_pacbio)),
+            ("ONT", "LongTR", "adotto/GIAB", metrics(input.longtr_truth_ont, input.rate_longtr_ont)),
+            ("ONT", "medaka tandem", "adotto/GIAB", metrics(input.medaka_truth_ont, input.rate_medaka_ont)),
+            ("PacBio", "inquiSTR", "TRGT", metrics(input.trgt_pacbio, input.rate_inquistr_pacbio)),
+            ("PacBio", "inquiSTR", "LongTR", metrics(input.longtr_pacbio, input.rate_inquistr_pacbio)),
+            ("ONT", "inquiSTR", "LongTR", metrics(input.longtr_ont, input.rate_inquistr_ont)),
+            ("ONT", "inquiSTR", "medaka tandem", metrics(input.medaka_ont, input.rate_inquistr_ont)),
         ]
 
         lines = ["Accuracy Summary", "================", ""]
