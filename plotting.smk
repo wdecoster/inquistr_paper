@@ -1204,7 +1204,7 @@ rule plot_puretarget_heatmap:
         hover = matrix.map(lambda v: f"{v:.0f} bp" if pd.notna(v) else "NA")
 
         # Render actual allele length labels in each cell
-        cell_labels = matrix.applymap(lambda v: f"{int(v):d}" if pd.notna(v) else "")
+        cell_labels = matrix.map(lambda v: f"{int(v):d}" if pd.notna(v) else "")
 
         fig = go.Figure(go.Heatmap(
             z=scaled.values,
@@ -1216,20 +1216,7 @@ rule plot_puretarget_heatmap:
             customdata=hover.values,
             hovertemplate="Sample: %{y}<br>Locus: %{x}<br>Length: %{customdata}<extra></extra>",
             colorscale=[[0, 'white'], [1, '#d62728']],
-            showscale=True,
-            colorbar=dict(
-                title=None,
-                orientation='h',
-                x=0.5,
-                y=-0.42,
-                xanchor='center',
-                yanchor='top',
-                tickvals=[0, 0.5, 1],
-                ticktext=['short', 'mid', 'long'],
-                tickfont=dict(size=17),
-                len=0.8,
-                thickness=18,
-            ),
+            showscale=False,
             zmin=0, zmax=1,
         ))
 
@@ -1255,7 +1242,7 @@ rule plot_puretarget_heatmap:
                 autorange='reversed',
                 automargin=True,
             ),
-            margin=dict(l=0, b=210, t=60, r=0),
+            margin=dict(l=0, b=120, t=60, r=0),
             width=800,
             height=600,
         )
