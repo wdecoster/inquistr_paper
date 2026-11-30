@@ -1,0 +1,11 @@
+technology,test_set,truth_set,within_3bp_percent,within_1bp_percent,exact_percent,call_rate_percent,n_targeted
+PacBio,inquiSTR,adotto/GIAB,99.83,99.42,97.01,99.48,1632969
+ONT,inquiSTR,adotto/GIAB,99.65,97.54,92.11,99.51,1632969
+PacBio,TRGT,adotto/GIAB,99.58,98.91,97.15,99.94,1632969
+PacBio,LongTR,adotto/GIAB,99.69,99.06,95.19,97.35,1632969
+ONT,LongTR,adotto/GIAB,98.62,94.31,86.35,98.55,1632969
+ONT,medaka tandem,adotto/GIAB,99.68,98.04,92.44,99.99,1632969
+PacBio,inquiSTR,TRGT,99.50,98.93,96.07,,
+PacBio,inquiSTR,LongTR,99.67,99.08,94.14,,
+ONT,inquiSTR,LongTR,98.44,94.00,84.18,,
+ONT,inquiSTR,medaka tandem,99.49,96.87,88.79,,

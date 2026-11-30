@@ -14,6 +14,8 @@ environment (see [Environment assumptions](#environment-assumptions)).
 | --- | --- |
 | `analysis.smk` | Main workflow: genotyping, benchmarking, tool comparison, and aggregation rules. `include`s `plotting.smk`. |
 | `plotting.smk` | Plotting rules that turn the aggregated `*.tsv` results into interactive HTML plots. |
+| `analysis_full_catalog.smk` | Accuracy and concordance benchmark of all callers on one common locus set from the full adotto v1.2.1 catalog (Table 1). `include`s `analysis.smk` for its constants and helpers; outputs go to `full_catalog/`. |
+| `scripts/make_figure1.py`, `scripts/make_supp_figure3.py` | Compose Figure 1 (A–C) and Supplementary Figure 3 as PNG/SVG/HTML from the aggregated timing tables. |
 
 Run the workflow with `analysis.smk` as the Snakefile:
 
@@ -98,7 +100,10 @@ inquiSTR_accuracy (vs adotto HG002 truth) → benchmarking/accuracy_{technology}
 
 ### 2. Tool comparison: inquiSTR vs TRGT vs LongTR (`tool_comparison/`)
 
-Runtime, memory, and genotype-concordance comparison on the full adotto catalog (5 replicates each).
+Runtime, memory, and genotype-concordance comparison on the 937k-locus TRGT-format adotto catalog
+(`adotto_TRGT.bed.gz`; 5 replicates each). medaka tandem (ONT) was timed the same way and is added
+to the runtime and memory plots from `tool_comparison/medaka_results.tsv`. LongTR has no thread
+option and ran on one core; inquiSTR, TRGT and medaka used 4 threads.
 
 ```
 download_adotto → adotto_TRGT.bed.gz → decompress_catalog → adotto_LongTR.bed
@@ -273,6 +278,22 @@ metrics_summary → tool_comparison/metrics_summary.txt
 metrics_accuracy → tool_comparison/metrics_accuracy.txt
   (accuracy %s parsed from the benchmark TSVs only)
 ```
+
+## Accuracy on the full adotto catalog (`analysis_full_catalog.smk`)
+
+Table 1 scores every caller on the same loci: the autosomal loci of the adotto v1.2.1 catalog (the
+catalog the GIAB HG002 truth was built on) up to 10 kb, with the highest-scoring annotated motif per
+locus (TRGT receives it as a pure `(motif)n` structure). TRGT, LongTR and medaka tandem run per
+chromosome and are gathered; inquiSTR runs genome-wide. Loci are matched on their start
+coordinate. Intermediate files go to `full_catalog/` and nothing from `analysis.smk` is overwritten.
+
+```bash
+snakemake -s analysis_full_catalog.smk full_catalog --use-conda --cores <N> --rerun-triggers mtime
+```
+
+The resulting table is `full_catalog/metrics_accuracy.csv` (copy: `metrics_accuracy_full_catalog.csv`).
+Runtimes were not re-measured on this catalog; Figure 1B/C and Supplementary Figure 3 use the
+937k-locus catalog of section 2.
 
 ## Outputs
 

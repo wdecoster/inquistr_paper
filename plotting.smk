@@ -216,7 +216,8 @@ rule plot_memory_usage:
 
 rule plot_tool_comparison_time:
     input:
-        "tool_comparison/results.tsv"
+        results = "tool_comparison/results.tsv",
+        medaka = "tool_comparison/medaka_results.tsv"
     output:
         "tool_comparison/runtime_plot.html"
     run:
@@ -224,14 +225,18 @@ rule plot_tool_comparison_time:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
 
-        # Read the data
-        df = pd.read_csv(input[0], sep='\t')
+        # Read the data; medaka tandem (ONT only) is timed on the same catalog and added from its own
+        # table. Only its rows are taken, so inquiSTR/LongTR keep the values of the main comparison.
+        df = pd.read_csv(input.results, sep='\t')
+        medaka = pd.read_csv(input.medaka, sep='\t')
+        medaka = medaka[medaka['tool'] == 'medaka tandem']
+        df = pd.concat([df, medaka[df.columns.intersection(medaka.columns)]], ignore_index=True)
         df['elapsed_minutes'] = df['elapsed_seconds'] / 60
 
         # Tools per subplot
         subplots = [
             ('PacBio', 'pacbio', ['inquiSTR', 'TRGT', 'inquiSTR+TRGT']),
-            ('ONT', 'ont', ['inquiSTR', 'LongTR', 'inquiSTR+LongTR']),
+            ('ONT', 'ont', ['inquiSTR', 'LongTR', 'medaka tandem', 'inquiSTR+LongTR']),
         ]
 
         tool_colors = {
@@ -239,6 +244,7 @@ rule plot_tool_comparison_time:
             'TRGT':           '#ff7f0e',
             'inquiSTR+TRGT':  '#d62728',
             'LongTR':         '#2ca02c',
+            'medaka tandem':  '#8c564b',
             'inquiSTR+LongTR':'#9467bd',
         }
 
@@ -320,7 +326,8 @@ rule plot_tool_comparison_time:
 
 rule plot_tool_comparison_memory:
     input:
-        "tool_comparison/results.tsv"
+        results = "tool_comparison/results.tsv",
+        medaka = "tool_comparison/medaka_results.tsv"
     output:
         "tool_comparison/memory_plot.html"
     run:
@@ -328,13 +335,17 @@ rule plot_tool_comparison_memory:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
 
-        # Read the data
-        df = pd.read_csv(input[0], sep='\t')
+        # Read the data; medaka tandem rows (ONT only) are added from its own table, as in the
+        # runtime plot, so inquiSTR/LongTR keep the values of the main comparison.
+        df = pd.read_csv(input.results, sep='\t')
+        medaka = pd.read_csv(input.medaka, sep='\t')
+        medaka = medaka[medaka['tool'] == 'medaka tandem']
+        df = pd.concat([df, medaka[df.columns.intersection(medaka.columns)]], ignore_index=True)
 
         # Tools per subplot
         subplots = [
             ('PacBio', 'pacbio', ['inquiSTR', 'TRGT', 'inquiSTR+TRGT']),
-            ('ONT', 'ont', ['inquiSTR', 'LongTR', 'inquiSTR+LongTR']),
+            ('ONT', 'ont', ['inquiSTR', 'LongTR', 'medaka tandem', 'inquiSTR+LongTR']),
         ]
 
         tool_colors = {
@@ -342,6 +353,7 @@ rule plot_tool_comparison_memory:
             'TRGT':           '#ff7f0e',
             'inquiSTR+TRGT':  '#d62728',
             'LongTR':         '#2ca02c',
+            'medaka tandem':  '#8c564b',
             'inquiSTR+LongTR':'#9467bd',
         }
 
